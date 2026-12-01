@@ -66,6 +66,14 @@ def collect(iface, medium=None, do_speed=True, do_scan=True, offline=False,
 
     phase.name = "start"
 
+    def timed(name, call, *a, **kw):
+        """Run one step and note its cost, so a slow run explains itself."""
+        began = time.monotonic()
+        try:
+            return call(*a, **kw)
+        finally:
+            timings[name] = round(time.monotonic() - began, 1)
+
     facts = {
         "iface": iface,
         "medium": medium,
@@ -85,10 +93,13 @@ def collect(iface, medium=None, do_speed=True, do_scan=True, offline=False,
         return facts
 
     if medium == "wired":
-        facts["link"] = wired.link(iface)
-        facts["lldp"] = wired.lldp(iface) if facts["link"].get("connected") else {}
-        facts["counters"] = wired.counters(iface) if facts["link"].get("connected") else {}
-        facts["packets"] = wired.packets(iface) if facts["link"].get("connected") else None
+        facts["link"] = timed("link.ethtool", wired.link, iface)
+        facts["lldp"] = (timed("link.lldp", wired.lldp, iface)
+                         if facts["link"].get("connected") else {})
+        facts["counters"] = (timed("link.counters", wired.counters, iface)
+                             if facts["link"].get("connected") else {})
+        facts["packets"] = (timed("link.packets", wired.packets, iface)
+                            if facts["link"].get("connected") else None)
         facts["aps"] = []
         link = facts["link"]
     else:
@@ -156,21 +167,26 @@ def collect(iface, medium=None, do_speed=True, do_scan=True, offline=False,
     # few seconds on every run.
     with ThreadPoolExecutor(max_workers=max(5, len(servers) + 3)) as pool:
         gateway_job = (
-            pool.submit(network.ping, iface, net["gateway"], 4)
+            pool.submit(timed, "probe.ping gateway", network.ping, iface,
+                        net["gateway"], 4)
             if net.get("gateway") else None
         )
-        internet_job = (None if offline
-                        else pool.submit(network.ping, iface, "1.1.1.1", 4))
-        captive_job = None if offline else pool.submit(network.captive, iface)
+        internet_job = (None if offline else
+                        pool.submit(timed, "probe.ping internet", network.ping,
+                                    iface, "1.1.1.1", 4))
+        captive_job = (None if offline else
+                       pool.submit(timed, "probe.captive", network.captive, iface))
         # every configured resolver is tested, not just the first: one dead
         # server behind three working ones is still a fault
         school_job = (
-            pool.submit(lambda: [network.resolve(server, DNS_NAME)
+            pool.submit(timed, "probe.dns local",
+                        lambda: [network.resolve(server, DNS_NAME)
                                  for server in servers])
             if servers else None
         )
-        public_job = (None if offline
-                      else pool.submit(network.resolve, "1.1.1.1", DNS_NAME))
+        public_job = (None if offline else
+                      pool.submit(timed, "probe.dns public", network.resolve,
+                                  "1.1.1.1", DNS_NAME))
 
         facts["ping_gateway"] = gateway_job.result() if gateway_job else None
         facts["ping_internet"] = internet_job.result() if internet_job else None
@@ -189,14 +205,14 @@ def collect(iface, medium=None, do_speed=True, do_scan=True, offline=False,
     if do_speed:
         phase("measuring speed")
         try:
-            facts["speed"] = network.download(seconds=5)
+            facts["speed"] = timed("speed.download", network.download, seconds=5)
         except Exception as exc:  # noqa: BLE001
             facts["speed"] = {"error": str(exc)}
         try:
-            facts["upload"] = network.upload()
+            facts["upload"] = timed("speed.upload", network.upload)
         except Exception as exc:  # noqa: BLE001
             facts["upload"] = {"error": str(exc)}
-        facts["latency"] = network.latency_ms()
+        facts["latency"] = timed("speed.http", network.latency_ms)
     else:
         facts["speed"] = {"skipped": True}
         facts["upload"] = {"skipped": True}

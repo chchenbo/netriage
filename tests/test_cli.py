@@ -1538,3 +1538,38 @@ def test_a_tunnel_run_says_so_and_does_not_claim_cable(monkeypatch):
     out = capture(render.print_facts, facts) + capture(render.print_summary, facts)
     assert "tunnel" in out
     assert "cable" not in out
+
+
+def test_the_slow_step_can_be_identified(monkeypatch):
+    """A 35-second run has to say which step took the 35 seconds."""
+    import time as _time
+
+    monkeypatch.setattr(cli.media, "kind_of", lambda iface: "wired")
+    monkeypatch.setattr(cli.wired, "link", lambda iface: {"connected": True})
+    monkeypatch.setattr(cli.wired, "lldp", lambda iface: {})
+
+    def slow_lldp(iface):
+        _time.sleep(0.05)
+        return {}
+
+    monkeypatch.setattr(cli.wired, "counters", slow_lldp)
+    monkeypatch.setattr(cli.wired, "packets", lambda iface: None)
+    monkeypatch.setattr(cli.network, "address", lambda iface: {
+        "ip": "10.0.0.2/24", "gateway": "10.0.0.1"})
+    monkeypatch.setattr(cli.network, "dns_servers", lambda iface: ["10.0.0.1"])
+    monkeypatch.setattr(cli.network, "ping", lambda iface, target, count=4: {
+        "avg": 0.3, "loss": 0, "jitter": 0.0})
+    monkeypatch.setattr(cli.network, "resolve", lambda server, name, timeout=4: {
+        "ok": True, "ms": 3, "server": server, "status": "ok"})
+    monkeypatch.setattr(cli.network, "captive", lambda iface: {"intercepted": False,
+                                                               "url": ""})
+    monkeypatch.setattr(cli.network, "download", lambda seconds=5: {
+        "mbps": 600.0, "peak": 800.0, "seconds": 0.6})
+    monkeypatch.setattr(cli.network, "upload", lambda: {"mbps": 300.0, "seconds": 0.3})
+    monkeypatch.setattr(cli.network, "latency_ms", lambda: {"avg": 50.0, "jitter": 8.0})
+
+    facts = cli.collect("eth0", do_speed=True, do_scan=False, offline=False)
+    timings = facts["timings"]
+    assert "speed.download" in timings
+    assert "probe.captive" in timings
+    assert timings["link.counters"] >= 0.05, "the slow step is visible"
